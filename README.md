@@ -51,6 +51,80 @@ sha256: `9e890c7177d5ccf307c3d3e4f410bc20b51cd10ad8651f33c951b3ca6b54de4b`
 Helye a telepítés után: `C:\Program Files\AI-NTIVIR\signatures\signatures.db`
 (app indításkor magától letölti, ha hiányzik)
 
+## 🧠 Modellek — integrált AI/klasszifikátorok
+
+> Az alábbi táblázat és részletek **2026-11-11-i lokális validáció** eredményei
+> (ONNX-shape leolvasás, nulla/egy bemenetek, scaler-inspekció, PyTorch
+> checkpoint-elemzés). Ahol a korábbi projektdokumentáció („1.txt") más
+> értéket állít, azt **„állítás"** jelöléssel különválasztjuk a mért tényektől.
+
+### Áttekintő táblázat
+
+| Modell | Bemenet | Architektúra | Funkció | Futásidejű státusz |
+|---|---|---|---|---|
+| `enhanced_threat_classifier.onnx` | 50 feat | kis MLP, sigmoid kimenet | fájl-ból fenyegetés-score | **LETILTVA** (v1.0.3 óta) |
+| `virus_detection_balanced.onnx` | 128 feat | MLP 128→256→128→64→32→1 | fő fenyegetés-klasszifikátor (config-ban deklarált) | nem töltődik be (árnyékolt) |
+| `virus_detection.onnx` | 128 feat | régebbi export, hasonló MLP | korai fenyegetés-klasszifikátor | nem töltődik be |
+| `emergency_safe_classifier.onnx` | 50 feat | kis MLP | „biztonságos-oldal” klasszifikátor | nyugalmi (sehol nem hivatkozott) |
+| `enhanced_feature_scaler.pkl` | 50 érték | dict-scaler (mean_/scale_) | a 50-fé modellek normalizálása | betöltve (normalizáció **degenerált**) |
+| `feature_scaler.pkl` | 128 érték | dict-scaler (valódi scale értékek) | a 128-fé modellek normalizálása | tartalékban |
+| `virus_detection.pth` / `_balanced.pth` | — | PyTorch tanító-állapotok | a .onnx-exportok forrás-súlyai | futásidőben nem használt (torch kizárva) |
+
+### Modellről modellre
+
+#### 1. `virus_detection_balanced.onnx` / `virus_detection_balanced.pth` — fő klasszifikátor
+- **Funkció**: bináris fenyegetés-osztályozó; a `config.json` (`ai_engine.model_path`) ezt deklarálja fő modellnek.
+- **Architektúra** (a `.pth` checkpointból kiolvasva, `BalancedVirusDetectionModel`): 128 → 256 → 128 → 64 → 32 → 1, sigmoid kimenettel (ONNX-ba süttve).
+- **Tanítási módszer** (projektdokumentáció szerint): PyTorch MLP; **360 000 minta** (180 000 a saját szignatúradb-ből származtatott „vírus”, 180 000 szintetikus tiszta), 250 epoch; a „balanced” változat a kiegyensúlyozott osztályarány miatt készült.
+- **Eredmények**: a `model_metadata.json` **95% pontosság / 0.94 precision / 0.96 recall / 0.95 F1**-et állít (2025-08-26); a `.pth` checkpoint `accuracy = 1.0`-t tartalmaz (tanítóhalmazon — ez tipikusan **túltanítás**-jel). A korábbi jegyzetek ~99,8%-ot említenek.
+- **Mért viselkedés** (2026-11-11): nulla-vektor → **0.5698**, teljes-egyek vektor → **1.0000** — a modell a valós, [0,1]-tartományú bemenetekre telít. **Nem töltődik be futásidőben**: a `load_model()` prioritási listája az `enhanced_threat_classifier.onnx`-ot találja először, így ez a modell árnyékolt.
+
+#### 2. `enhanced_threat_classifier.onnx` — a 50-jellemzős „enhanced” modell
+- **Funkció**: fenyegetés-score gyors előszűréshez; a `load_model()` prioritási listája miatt **ez az, ami futásidőben ténylegesen betöltődik**.
+- **Architektúra**: kis MLP, bemenet `[1, 50]`, sigmoid kimenet (a 50 jellemzőt az `extract_file_features_for_ai` állítja elő: méret/entropia/bágyakoriság/PE-alapok).
+- **Tanítási módszer**: a társított scaler (`enhanced_feature_scaler.pkl`) alapján **1000 minta**, sablon-jellemzőkkel; a `scale_` vektor **csupa 1.0** (a scaler sosem volt valódi adatra illesztve).
+- **Mért eredmény (2026-11-11, bizonyított)**: **konstans ~0.4256 kimenet MINDEN valós fájlra** (notepad.exe, cmd.exe, saját telepítő és MT4/MT5 telepítők egyaránt — 16 tizedesjegyig azonos); csak tartományon kívüli szintetikus bemenetre reagál (random → 0.92–0.97, teljes-egyek → 0.9993). Ez a konstans a „gyanús” sávba (0.3–0.6) esett, és minden telepítőt hamisan riasztott.
+- **Státusz**: **LETILTVA v1.0.3 óta** — a `predict_with_ai_model()` azonnal `None`-t ad (egyszeri logüzenettel), a detektálás a szignatúra-motorra és a szabályalapú elemzőre épül. Újratanításig nem kapcsolható vissza.
+
+#### 3. `virus_detection.onnx` / `virus_detection.pth` — első generáció
+- **Funkció**: a legelső fenyegetés-klasszifikátor (128 jellemző).
+- **Architektúra** (a `.pth`-ből): 128 → 1024 → 512 → … → 1 — nagyobb MLP, mint a „balanced”.
+- **Mért viselkedés**: nulla → 0.5307, teljes-egyek → 1.0000 (telítés, mint a balanced-nél).
+- **Státusz**: nem töltődik be; a `.pth` a tanítás forrás-állapota (a `torch` kizárásra került a telepítő-csomagból méret miatt).
+
+#### 4. `emergency_safe_classifier.onnx` — biztonságos-oldali kis modell
+- **Funkció**: „ez biztonságos” irányú kis klasszifikátor (50 jellemző).
+- **Mért viselkedés**: nulla → 0.1192, egyesek → 0.1824 (alacsony kimenetek, ahogy a neve is jelzi).
+- **Státusz**: nyugalmi — futásidőben egyetlen komponens sem hivatkozik rá; a későbbi kétszintű döntésben („veszélyes?” + „biztosan tiszta?”) tervezett hasznosítás.
+
+#### 5. Scalerek — jellemző-normalizálás
+- **`enhanced_feature_scaler.pkl`**: dict (mean_/scale_/var_/n_features_in_=50), **n_samples_seen_ = 1000**, `scale_` **csupa 1.0** → sosem illesztették valódi adatra; a normalizáció ezért gyakorlatilag csak eltolás.
+- **`feature_scaler.pkl`**: dict (n_features_in_=128), **valódi, illesztett `scale_` értékekkel** — ez a használható scaler, a 128-fé modellekhez.
+- Következmény: az 50-fé modell (1.) bemenetei normalizálatlanok maradtak, ami a telítés egyik fő oka.
+
+### Tanítási módszer — összefoglaló (dokumentált állítások)
+
+- A projektcsalád jegyzetei szerint a modellek **PyTorch MLP-ekk** (128→64→32→1 és változatok), **360 000 mintán** tanítva (180 000 a saját szignatúradb-ből származtatott „vírus”, 180 000 szintetikus tiszta), **250 epoch**; jelentett pontosság ~99,8% („balanced” változat: metadata szerint 95% / F1 0.95; checkpoint: 1.0).
+- A jelentett értékek **nem függetlenül validáltak**; a 2026-11-11-i lokális mérések (fenti táblázat) a valós fájl-bemenetekre **degenerált/telítő viselkedést** mutattak — ez a különbség dokumentált és a futásidejű döntésekben kezelve.
+- Az eredeti tanító-szkriptek (`create_virus_detection_ai_model.py`, `create_balanced_ai_model.py`, `retrain_ai_model.py`, `convert_retrained_model.py`) a projektcsalád archívumában léteznek, **nem részei e repónak**; futásidejű (kísérleti) újratanító-komponensek a `src/ai/` mappában vannak (memória-optimalizálás miatt kikapcsolva).
+
+### Futásidejű döntési réteg (mi van most élesben)
+
+| Réteg | Mit csinál | Miért |
+|---|---|---|
+| **Szignatúra-motor** | 559 456 hash (MD5/SHA1/SHA256) azonnali egyezés → Score 1.0 → karantén | megbízható, tesztelt (EICAR élesben: észlelés + karantén ✓) |
+| **Szabályalapú elemző** (`_fallback_analyze`) | végződés (exe +0.3), >10 MB (+0.2); küszöb: gyanús 0.55 / fenyegetés 0.75 | a letiltott AI-t helyettesíti, karantén-küszöbök a FP-mentességhez kalibrálva |
+| **Heurisztika** | statikus tulajdonságok + PE-elemzés, **plafon 0.6** | entrópia önmagában sosem indít karantént (csomagolt telepítők védelme) |
+| **AI-pontozás** | **letiltva** (konstans kimenet) | degenerált modell; v0.2-ben valódi adatokon újratanítás |
+
+### v0.2 — AI-újratanítási terv (roadmap)
+
+1. **Valódi minták**: MalwareBazaar/URLhaus feed → jellemzők kinyerése a meglévő 50/128-dim kinyerőkkel (tiszta + kártékony osztályok)
+2. **Scaler illesztése**: sklearn `StandardScaler` mentése sklearn-objektumként (nem dict) — a `feature_scaler.pkl` (128) már valódi értékekkel készült, mintaként szolgál
+3. **Held-out validáció**: 80/20 felosztás, precision/recall/F1 + hamis-pozitív arány mérése tiszta fájlokon (nem csak tanító-küszöb)
+4. **Küszöb-kalibrálás**: az ONNX kimenet RTP-küszöbökre hangolása, majd az AI-réteg fokozatos visszakapcsolása
+5. Cél: a modell önállóan is **megkülönböztesse** a tiszta és kártékony fájlokat (jelenleg konstans kimenetet ad) — majd visszakerülhet a futásidejű pontozásba
+
 ## Projektstruktúra
 
 ```
@@ -61,7 +135,7 @@ src/core/                   AI engine, file monitor, karantén
 src/detection/              szignatúra-, heurisztika-, anomália-motorok
 src/protection/             valós idejű védelem, böngészővédelem
 src/gui/                    PyQt5 felület
-models/                     ONNX modellek + scalerek
+models/                     ONNX modellek + scalerek → részletes leírás: fenti „Modellek” szekció
 signatures/                 signatures.db (Git LFS + telepítéskori letöltés)
 docs/                       fejlesztési dokumentáció (HU)
 tests/, tools/              tesztek és smoke-check
