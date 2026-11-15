@@ -125,6 +125,84 @@ Helye a telepítés után: `C:\Program Files\AI-NTIVIR\signatures\signatures.db`
 4. **Küszöb-kalibrálás**: az ONNX kimenet RTP-küszöbökre hangolása, majd az AI-réteg fokozatos visszakapcsolása
 5. Cél: a modell önállóan is **megkülönböztesse** a tiszta és kártékony fájlokat (jelenleg konstans kimenetet ad) — majd visszakerülhet a futásidejű pontozásba
 
+> 🇬🇧 English version of this section below: [AI Models (English)](#-ai-models-english)
+
+---
+
+## 🧠 AI Models (English)
+
+> The table and details below are the results of **local validation on 2026-11-11**
+> (ONNX shape inspection, zero/ones inputs, scaler inspection, PyTorch
+> checkpoint analysis). Where earlier project notes claim different values,
+> they are labeled as **"claimed"** and kept separate from measured facts.
+
+### Overview
+
+| Model | Input | Architecture | Function | Runtime status |
+|---|---|---|---|---|
+| `enhanced_threat_classifier.onnx` | 50 feat | small MLP, sigmoid output | per-file threat score | **DISABLED** (since v1.0.3) |
+| `virus_detection_balanced.onnx` | 128 feat | MLP 128→256→128→64→32→1 | primary threat classifier (declared in `config.json`) | shadowed, not loaded |
+| `virus_detection.onnx` | 128 feat | older export, similar MLP | early threat classifier | not loaded |
+| `emergency_safe_classifier.onnx` | 50 feat | small MLP | "safe-side" classifier | dormant (unreferenced) |
+| `enhanced_feature_scaler.pkl` | 50 values | dict scaler (mean_/scale_) | normalization for the 50-feature models | loaded (degenerate) |
+| `feature_scaler.pkl` | 128 values | dict scaler (real fitted scale values) | normalization for the 128-feature models | spare |
+| `virus_detection.pth` / `_balanced.pth` | — | PyTorch training states | source weights of the ONNX exports | unused at runtime (torch excluded) |
+
+### Per-model details
+
+#### 1. `virus_detection_balanced.onnx` / `virus_detection_balanced.pth` — primary classifier
+- **Function**: binary threat classifier; declared as the main model in `config.json` (`ai_engine.model_path`).
+- **Architecture** (read from the `.pth` checkpoint, class `BalancedVirusDetectionModel`): 128 → 256 → 128 → 64 → 32 → 1, sigmoid output baked into the ONNX export.
+- **Training method** (per project documentation): PyTorch MLP; **360,000 samples** (180,000 "malware" derived from the signature DB + 180,000 synthetic benign), 250 epochs; the "balanced" variant was created for balanced class ratios.
+- **Results**: `model_metadata.json` claims **95% accuracy / 0.94 precision / 0.96 recall / 0.95 F1** (2025-08-26); the `.pth` checkpoint stores `accuracy = 1.0` (on the training set — typically a sign of overfitting); earlier notes mention ~99.8%.
+- **Measured behavior** (2026-11-11): zero vector → **0.5698**, all-ones vector → **1.0000** — the model saturates on real, [0,1]-range inputs. It is **NOT loaded at runtime**: `load_model()`'s priority list finds `enhanced_threat_classifier.onnx` first, so this model is shadowed.
+
+#### 2. `enhanced_threat_classifier.onnx` — the 50-feature "enhanced" model
+- **Function**: fast threat pre-scoring; due to `load_model()`'s priority list this is the model that actually loads at runtime.
+- **Architecture**: small MLP, input `[1, 50]`, sigmoid output (the 50 features are produced by `extract_file_features_for_ai`: size/entropy/byte frequencies/PE basics).
+- **Training method**: per its scaler, **1,000 samples** with template features; the `scale_` vector is **all 1.0** (the scaler was never fitted to real data).
+- **Measured result (2026-11-11, verified)**: a **CONSTANT ~0.4256 output for EVERY real file** (notepad.exe, cmd.exe, our own installer and MT4/MT5 installers alike — identical to 16 decimal places); it only reacts to out-of-range synthetic inputs (random → 0.92–0.97, all-ones → 0.9993). That constant fell into the "suspicious" band (0.3–0.6) and flagged every installer as suspicious.
+- **Status**: **DISABLED since v1.0.3** — `predict_with_ai_model()` returns `None` immediately (one-time log line); detection runs on the signature engine and the rule-based analyzer. It stays disabled until retrained.
+
+#### 3. `virus_detection.onnx` / `virus_detection.pth` — first generation
+- **Function**: the earliest threat classifier (128 features).
+- **Architecture** (from the `.pth`): 128 → 1024 → 512 → … → 1 — a larger MLP than the "balanced" one.
+- **Measured behavior**: zeros → 0.5307, all-ones → 1.0000 (saturates like the others).
+- **Status**: not loaded; the `.pth` is the training source state (`torch` is excluded from the installer bundle for size).
+
+#### 4. `emergency_safe_classifier.onnx` — small "safe-side" model
+- **Function**: a "this is safe" direction classifier (50 features).
+- **Measured behavior**: zeros → 0.1192, ones → 0.1824 (low outputs, as the name suggests).
+- **Status**: dormant — no runtime component references it; planned use in a future two-stage decision ("dangerous?" + "definitely clean?").
+
+#### 5. Scalers — feature normalization
+- **`enhanced_feature_scaler.pkl`**: dict (mean_/scale_/var_/n_features_in_=50), **n_samples_seen_ = 1000**, `scale_` is **all 1.0** → never fitted to real data; normalization is effectively a shift only.
+- **`feature_scaler.pkl`**: dict (n_features_in_=128) with **real fitted `scale_` values** — this is the usable scaler, for the 128-feature models.
+- Consequence: the 50-feature model's inputs were never truly normalized, a main cause of its saturation.
+
+### Training method — summary (documented claims)
+
+- Per the project family's notes, the models are **PyTorch MLPs** (128→64→32→1 and variants) trained on **360,000 samples** (180,000 "malware" derived from the signature DB + 180,000 synthetic benign), **250 epochs**; reported accuracy ~99.8% ("balanced": metadata says 95% / F1 0.95; checkpoint: 1.0).
+- The reported values are **not independently validated**; local measurements on 2026-11-11 showed degenerate/saturating behavior on real file inputs — this discrepancy is documented and handled in runtime decisions.
+- The original training scripts (`create_virus_detection_ai_model.py`, `create_balanced_ai_model.py`, `retrain_ai_model.py`, `convert_retrained_model.py`) exist in the project family archive, **not in this repository**; experimental runtime retraining components live under `src/ai/` (disabled for memory optimization).
+
+### Runtime decision layer (what is actually live)
+
+| Layer | What it does | Why |
+|---|---|---|
+| **Signature engine** | 559,456 hashes (MD5/SHA1/SHA256) instant match → Score 1.0 → quarantine | reliable, field-tested (EICAR detected + quarantined live) |
+| **Rule-based analyzer** (`_fallback_analyze`) | extension (exe +0.3), >10 MB (+0.2); thresholds: suspicious 0.55 / threat 0.75 | replaces the disabled AI; quarantine thresholds calibrated for FP-freedom |
+| **Heuristics** | static properties + PE analysis, **capped at 0.6** | entropy alone never triggers quarantine (protection for packed installers) |
+| **AI scoring** | **disabled** (constant output) | degenerate model; retraining planned in v0.2 |
+
+### v0.2 — AI retraining roadmap
+
+1. **Real samples**: MalwareBazaar/URLhaus feeds → features via the existing 50/128-dim extractors (malicious + benign classes)
+2. **Fit the scaler**: store an sklearn `StandardScaler` as a real sklearn object (not a dict) — `feature_scaler.pkl` (128) was fitted with real values and serves as a template
+3. **Held-out validation**: 80/20 split, precision/recall/F1 + false-positive rate measured on clean files (not just training thresholds)
+4. **Threshold calibration**: tune the ONNX output to RTP thresholds, then gradually re-enable the AI layer
+5. **Goal**: the model must **distinguish** clean from malicious files on its own (currently a constant output) — then it can return to runtime scoring
+
 ## Projektstruktúra
 
 ```
